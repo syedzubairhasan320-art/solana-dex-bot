@@ -1,0 +1,6 @@
+solana
+solders
+requests
+aiohttp
+python-dotenv
+pandas
