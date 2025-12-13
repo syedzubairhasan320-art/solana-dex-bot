@@ -1,33 +1,24 @@
 #!/usr/bin/env python3
 """
-FINAL SOLANA DEX + JUPITER TRADING BOT (STABLE)
+OPTION A – FINAL SOLANA TRADING BOT (STABLE)
 
-A) Auto Buy
-B) Auto PnL Update (SOL based)
-C) DexScreener Discovery (rate-limited)
-D) Jupiter v6 Execution ONLY
-E) Telegram Alerts (NO spam)
-F) Graceful Shutdown Alert
+Discovery  : DexScreener (SAFE)
+Execution  : Jupiter v6 ONLY
+
+NO token.jup.ag
+NO dead endpoints
+NO Telegram spam
 """
 
-# ===================== IMPORTS =====================
-import os
-import time
-import json
-import base64
-import logging
-import requests
-import signal
-import sys
+import os, time, json, base64, logging, requests, signal, sys
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 
 from solana.rpc.api import Client
 from solders.keypair import Keypair
 from solders.transaction import VersionedTransaction
-from solders.pubkey import Pubkey
 
-# ===================== ENV =====================
+# ================= ENV =================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
@@ -38,51 +29,41 @@ TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 
 TRADE_AMOUNT_SOL = float(os.getenv("TRADE_AMOUNT_SOL", "0.02"))
 
-# ===================== CONSTANTS =====================
-SCAN_INTERVAL = 60            # seconds
-PNL_UPDATE_INTERVAL = 300     # seconds
+if not RPC_URL or not PRIVATE_KEY:
+    raise SystemExit("❌ RPC_URL / PRIVATE_KEY missing")
 
-MAX_OPEN_TRADES = 2
-MAX_TRADES_PER_DAY = 5
-
-MIN_LIQ_USD = 50_000
-MIN_SCORE = 60
-AGE_MIN_DAYS = 0
-AGE_MAX_DAYS = 14
-
+# ================= CONSTANTS =================
 SOL_MINT = "So11111111111111111111111111111111111111112"
 LAMPORTS_PER_SOL = 1_000_000_000
 
+MIN_LIQ_USD = 50_000
+MAX_TOKEN_AGE_DAYS = 14
+MAX_OPEN_TRADES = 2
+MAX_TRADES_PER_DAY = 5
+
+SCAN_INTERVAL = 60
+
 DEX_API = "https://api.dexscreener.com/latest/dex/pairs/solana"
 
-# ===================== LOGGING =====================
+# ================= LOGGING =================
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler("bot.log")
-    ]
 )
 log = logging.getLogger("BOT")
 
-# ===================== VALIDATION =====================
-if not RPC_URL or not PRIVATE_KEY:
-    raise SystemExit("❌ RPC_URL or PRIVATE_KEY missing")
-
+# ================= CLIENT =================
 client = Client(RPC_URL)
 
-# ===================== WALLET =====================
 def load_keypair(pk: str) -> Keypair:
-    pk = pk.strip()
-    if pk.startswith("["):
+    if pk.strip().startswith("["):
         return Keypair.from_bytes(bytes(json.loads(pk)))
     return Keypair.from_base58_string(pk)
 
 kp = load_keypair(PRIVATE_KEY)
-WALLET_PUBKEY = kp.pubkey()
+WALLET = str(kp.pubkey())
 
-# ===================== TELEGRAM =====================
+# ================= TELEGRAM =================
 def tg(msg: str):
     if not TG_TOKEN or not TG_CHAT_ID:
         return
@@ -92,72 +73,54 @@ def tg(msg: str):
             json={"chat_id": TG_CHAT_ID, "text": msg},
             timeout=10
         )
-    except Exception:
+    except:
         pass
 
-# ===================== SHUTDOWN ALERT =====================
-def shutdown_handler(sig, frame):
-    tg("🛑 BOT STOPPED / VPS SHUTDOWN")
-    log.warning("BOT STOPPED")
+# ================= SAFE EXIT =================
+def shutdown(sig, frame):
+    tg("🛑 BOT STOPPED SAFELY")
     sys.exit(0)
 
-signal.signal(signal.SIGINT, shutdown_handler)
-signal.signal(signal.SIGTERM, shutdown_handler)
+signal.signal(signal.SIGTERM, shutdown)
+signal.signal(signal.SIGINT, shutdown)
 
-# ===================== HELPERS =====================
-def safe_json(resp):
+# ================= HELPERS =================
+def safe_json(r):
     try:
-        if not resp or "json" not in resp.headers.get("Content-Type", ""):
-            return None
-        return resp.json()
-    except Exception:
-        return None
+        if r and "json" in r.headers.get("Content-Type", ""):
+            return r.json()
+    except:
+        pass
+    return None
 
-# ===================== TOKEN AGE =====================
-def get_token_age_days(mint: str) -> int:
-    try:
-        sigs = client.get_signatures_for_address(
-            Pubkey.from_string(mint), limit=1
-        ).value
-        if not sigs:
-            return 999
-
-        block_time = client.get_block_time(sigs[0].slot).value
-        if not block_time:
-            return 999
-
-        return int((time.time() - block_time) / 86400)
-    except Exception:
-        return 999
-
-# ===================== DEX DISCOVERY =====================
-def fetch_dex_pairs():
+# ================= DEX DISCOVERY =================
+def fetch_pairs():
     try:
         r = requests.get(
             DEX_API,
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=15
+            timeout=10
         )
         data = safe_json(r)
         return data.get("pairs", []) if data else []
-    except Exception:
+    except:
         return []
 
-# ===================== JUPITER =====================
-def jupiter_quote(input_mint, output_mint, lamports):
+# ================= JUPITER =================
+def jupiter_quote(inp, out, lamports):
     try:
         r = requests.get(
             "https://quote-api.jup.ag/v6/quote",
             params={
-                "inputMint": input_mint,
-                "outputMint": output_mint,
+                "inputMint": inp,
+                "outputMint": out,
                 "amount": lamports,
-                "slippageBps": 100
+                "slippageBps": 100,
             },
-            timeout=15
+            timeout=10,
         )
         return safe_json(r)
-    except Exception:
+    except:
         return None
 
 def jupiter_swap(quote):
@@ -166,10 +129,10 @@ def jupiter_swap(quote):
             "https://quote-api.jup.ag/v6/swap",
             json={
                 "quoteResponse": quote,
-                "userPublicKey": str(WALLET_PUBKEY),
-                "wrapAndUnwrapSol": True
+                "userPublicKey": WALLET,
+                "wrapAndUnwrapSol": True,
             },
-            timeout=20
+            timeout=15,
         )
         data = safe_json(r)
         if not data:
@@ -179,44 +142,20 @@ def jupiter_swap(quote):
             base64.b64decode(data["swapTransaction"])
         )
         tx.sign([kp])
-        return client.send_raw_transaction(
-            tx.serialize(),
-            skip_preflight=True
-        )
-    except Exception:
+        return client.send_raw_transaction(tx.serialize(), skip_preflight=True)
+    except:
         return None
 
-# ===================== SCORE =====================
-def calc_score(pair):
-    score = 0
-
-    liq = pair.get("liquidity", {}).get("usd", 0)
-    vol = pair.get("volume", {}).get("h24", 0)
-    change = pair.get("priceChange", {}).get("h1", 0)
-
-    if liq >= 200_000: score += 25
-    elif liq >= 100_000: score += 20
-    elif liq >= 50_000: score += 15
-
-    if vol >= 500_000: score += 20
-    elif vol >= 200_000: score += 15
-
-    if change >= 10: score += 20
-    elif change >= 5: score += 10
-
-    return score
-
-# ===================== STATE =====================
+# ================= STATE =================
 open_trades = {}
 trades_today = 0
 current_day = datetime.now(timezone.utc).date()
-last_pnl_update = 0
 
-# ===================== MAIN =====================
+# ================= MAIN =================
 def main():
-    global trades_today, current_day, last_pnl_update
+    global trades_today, current_day
 
-    tg("🚀 SOLANA BOT STARTED")
+    tg("🚀 SOLANA BOT STARTED (OPTION A)")
     log.info("BOT STARTED")
 
     while True:
@@ -226,7 +165,7 @@ def main():
                 trades_today = 0
                 current_day = today
 
-            pairs = fetch_dex_pairs()
+            pairs = fetch_pairs()
             log.info("SCAN %d PAIRS", len(pairs))
 
             for p in pairs:
@@ -236,20 +175,19 @@ def main():
                     break
 
                 base = p.get("baseToken", {})
-                mint = base.get("address")
                 symbol = base.get("symbol")
+                mint = base.get("address")
 
-                if not mint or not symbol:
+                if not symbol or not mint:
                     continue
                 if symbol in open_trades:
                     continue
 
-                age = get_token_age_days(mint)
-                if age < AGE_MIN_DAYS or age > AGE_MAX_DAYS:
-                    continue
+                liq = p.get("liquidity", {}).get("usd", 0)
+                created = p.get("pairCreatedAt", 0)
+                age_days = int((time.time()*1000 - created) / 86400000) if created else 999
 
-                score = calc_score(p)
-                if score < MIN_SCORE:
+                if liq < MIN_LIQ_USD or age_days > MAX_TOKEN_AGE_DAYS:
                     continue
 
                 lamports = int(TRADE_AMOUNT_SOL * LAMPORTS_PER_SOL)
@@ -263,34 +201,19 @@ def main():
 
                 open_trades[symbol] = {
                     "mint": mint,
-                    "entry_sol": TRADE_AMOUNT_SOL
+                    "entry_sol": TRADE_AMOUNT_SOL,
+                    "time": time.time()
                 }
                 trades_today += 1
 
-                tg(f"🟢 BUY {symbol}\n{TRADE_AMOUNT_SOL} SOL\nTX: {sig}")
-                log.info("BUY %s", symbol)
-
-            # ===== PNL UPDATE =====
-            if time.time() - last_pnl_update >= PNL_UPDATE_INTERVAL:
-                last_pnl_update = time.time()
-                for sym, pos in open_trades.items():
-                    quote = jupiter_quote(
-                        pos["mint"],
-                        SOL_MINT,
-                        LAMPORTS_PER_SOL
-                    )
-                    if not quote:
-                        continue
-
-                    cur_sol = int(quote["outAmount"]) / LAMPORTS_PER_SOL
-                    pnl = ((cur_sol - pos["entry_sol"]) / pos["entry_sol"]) * 100
-                    tg(f"📊 {sym} PnL: {pnl:.2f}%")
+                log.info("BUY %s | %s", symbol, sig)
+                tg(f"🟢 BUY {symbol}\n{sig}")
 
             time.sleep(SCAN_INTERVAL)
 
         except Exception as e:
             log.exception("MAIN LOOP ERROR")
-            tg("❌ BOT ERROR – CHECK VPS LOGS")
+            tg("❌ BOT ERROR – CHECK VPS LOG")
             time.sleep(15)
 
 if __name__ == "__main__":
