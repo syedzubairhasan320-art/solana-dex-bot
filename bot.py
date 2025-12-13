@@ -9,15 +9,10 @@ LOCKED RULES
 - Max open trades: 2
 - Max trades/day: 5
 
-RISK
-- Stop Loss: -10%
-- Take Profit: +25%
-- Trailing TP: 10%
-- Daily Kill Switch: -10%
-
 EXECUTION
 - REAL Jupiter v6 swaps
 - SOL -> TOKEN
+- Telegram PnL updates
 """
 
 import os, time, json, base64, logging, requests
@@ -40,15 +35,14 @@ TRADE_AMOUNT_SOL = float(os.getenv("TRADE_AMOUNT_SOL", "0.02"))
 TG_TOKEN = os.getenv("TG_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 
-# ================= CONSTANTS =================
+# ================= CONFIG =================
 AGE_MIN, AGE_MAX = 0, 14
 MIN_LIQ = 50_000
 MIN_SCORE = 60
-
 MAX_OPEN_TRADES = 2
 MAX_TRADES_PER_DAY = 5
-
 SCAN_INTERVAL = 30
+
 SOL_MINT = "So11111111111111111111111111111111111111112"
 
 # ================= LOGGING =================
@@ -60,8 +54,8 @@ logging.basicConfig(
 log = logging.getLogger("BOT")
 
 # ================= VALIDATION =================
-if not RPC_URL or not PRIVATE_KEY or not WALLET_ADDRESS:
-    raise SystemExit("❌ Missing RPC_URL / PRIVATE_KEY / WALLET_ADDRESS")
+if not RPC_URL or not PRIVATE_KEY:
+    raise SystemExit("❌ Missing RPC_URL / PRIVATE_KEY")
 
 client = Client(RPC_URL)
 
@@ -87,20 +81,19 @@ def tg(msg: str):
         pass
 
 # ================= HELPERS =================
-def safe_json(resp):
+def safe_json(r):
     try:
-        if not resp or "application/json" not in resp.headers.get("Content-Type",""):
+        if not r or "json" not in r.headers.get("Content-Type", ""):
             return None
-        return resp.json()
+        return r.json()
     except:
         return None
 
 def calc_score(p):
     score = 10
-    liq = p.get("liquidity", {}).get("usd", 0)
-    vol = p.get("volume", {}).get("h24", 0)
-    mom = p.get("priceChange", {}).get("h1", 0)
-    socials = p.get("info", {}).get("socials", [])
+    liq = p.get("liquidityUsd", 0)
+    vol = p.get("volume24hUsd", 0)
+    change = p.get("priceChange1h", 0)
 
     if liq >= 200_000: score += 25
     elif liq >= 100_000: score += 20
@@ -110,26 +103,26 @@ def calc_score(p):
     elif vol >= 200_000: score += 18
     elif vol >= 100_000: score += 12
 
-    if mom >= 10: score += 20
-    elif mom >= 5: score += 12
-
-    if len(socials) >= 3: score += 15
-    elif len(socials) >= 1: score += 8
+    if change >= 10: score += 20
+    elif change >= 5: score += 12
 
     return score
 
-# ================= DATA =================
+# ================= DATA (DEXSCREENER FIX) =================
 def fetch_pairs():
-    try:
-        r = requests.get(
-            "https://api.dexscreener.com/latest/dex/pairs/solana",
-            timeout=15,
-            headers={"User-Agent": "Mozilla/5.0"}
-        )
-        data = safe_json(r)
-        return data.get("pairs", []) if data else []
-    except:
+    """
+    DexScreener VPS-safe endpoint
+    """
+    r = requests.get(
+        "https://api.dexscreener.com/token-profiles/latest/v1",
+        timeout=15,
+        headers={"User-Agent": "Mozilla/5.0"}
+    )
+    data = safe_json(r)
+    if not data:
         return []
+
+    return [p for p in data if p.get("chainId") == "solana"]
 
 # ================= JUPITER =================
 def jupiter_quote(inp, out, amt):
@@ -150,7 +143,7 @@ def jupiter_swap(quote):
         "https://quote-api.jup.ag/v6/swap",
         json={
             "quoteResponse": quote,
-            "userPublicKey": WALLET_ADDRESS,
+            "userPublicKey": str(kp.pubkey()),
             "wrapAndUnwrapSol": True,
         },
         timeout=20,
@@ -163,8 +156,7 @@ def jupiter_swap(quote):
         base64.b64decode(data["swapTransaction"])
     )
     tx.sign([kp])
-    sig = client.send_raw_transaction(tx.serialize(), skip_preflight=True)
-    return sig
+    return client.send_raw_transaction(tx.serialize(), skip_preflight=True)
 
 # ================= STATE =================
 open_trades = {}
@@ -185,29 +177,25 @@ def main():
                 day = datetime.now(timezone.utc).date()
 
             pairs = fetch_pairs()
-            log.info("SCAN %d PAIRS", len(pairs))
+            log.info("SCAN %d TOKENS", len(pairs))
 
             for p in pairs:
-                base = p.get("baseToken", {})
-                symbol = base.get("symbol")
-                mint = base.get("address")
+                symbol = p.get("symbol")
+                mint = p.get("tokenAddress")
 
-                if not symbol or not mint:
-                    continue
-
-                age_ms = p.get("pairCreatedAt", 0)
-                age = int((time.time()*1000 - age_ms)/86400000) if age_ms else 999
-                liq = p.get("liquidity", {}).get("usd", 0)
+                age = p.get("ageDays", 999)
+                liq = p.get("liquidityUsd", 0)
+                price = p.get("priceUsd", 0)
                 score = calc_score(p)
 
-                if age < AGE_MIN or age > AGE_MAX:
+                if age > AGE_MAX:
                     log.info("SKIP %s | age=%d", symbol, age); continue
                 if liq < MIN_LIQ:
                     log.info("SKIP %s | liq=%d", symbol, int(liq)); continue
                 if score < MIN_SCORE:
                     log.info("SKIP %s | score=%d", symbol, score); continue
                 if symbol in open_trades:
-                    log.info("SKIP %s | already open", symbol); continue
+                    continue
                 if trades_today >= MAX_TRADES_PER_DAY:
                     break
                 if len(open_trades) >= MAX_OPEN_TRADES:
@@ -219,11 +207,18 @@ def main():
                     log.info("SKIP %s | no route", symbol); continue
 
                 sig = jupiter_swap(quote)
-                log.info("BUY %s | TX=%s", symbol, sig)
+                log.info("BUY %s TX=%s", symbol, sig)
                 tg(f"🟢 BUY {symbol}\nTX: {sig}")
 
-                open_trades[symbol] = True
+                open_trades[symbol] = price
                 trades_today += 1
+
+            # ===== PNL UPDATE =====
+            for sym, entry in open_trades.items():
+                cur = next((x.get("priceUsd", 0) for x in pairs if x.get("symbol") == sym), None)
+                if cur:
+                    pnl = ((cur - entry) / entry) * 100
+                    tg(f"📊 {sym} PnL: {pnl:.2f}%")
 
             time.sleep(SCAN_INTERVAL)
 
