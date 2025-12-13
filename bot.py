@@ -1,22 +1,24 @@
 #!/usr/bin/env python3
 """
-FINAL SOLANA AUTO TRADING BOT – LIVE MONEY (PRODUCTION)
+FINAL SOLANA DEX + JUPITER TRADING BOT (STABLE)
 
-LOGIC (LOCKED):
-- Token age: 0–14 days (on-chain)
-- Liquidity: REAL Jupiter depth check (>= ~$50k)
-- Score >= 60 (route + momentum based)
-- Max open trades: 2
-- Max trades/day: 5
-
-EXECUTION:
-- Jupiter v6 swaps ONLY
-- No DexScreener
-- Real PnL tracking (SOL based)
-- Telegram alerts
+A) Auto Buy
+B) Auto PnL Update (SOL based)
+C) DexScreener Discovery (rate-limited)
+D) Jupiter v6 Execution ONLY
+E) Telegram Alerts (NO spam)
+F) Graceful Shutdown Alert
 """
 
-import os, time, json, base64, logging, requests
+# ===================== IMPORTS =====================
+import os
+import time
+import json
+import base64
+import logging
+import requests
+import signal
+import sys
 from datetime import datetime, timezone
 from dotenv import load_dotenv
 
@@ -25,7 +27,7 @@ from solders.keypair import Keypair
 from solders.transaction import VersionedTransaction
 from solders.pubkey import Pubkey
 
-# ================= ENV =================
+# ===================== ENV =====================
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
@@ -36,43 +38,51 @@ TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 
 TRADE_AMOUNT_SOL = float(os.getenv("TRADE_AMOUNT_SOL", "0.02"))
 
-# ================= CONSTANTS =================
-AGE_MIN = 0
-AGE_MAX = 14
-MIN_SCORE = 60
+# ===================== CONSTANTS =====================
+SCAN_INTERVAL = 60            # seconds
+PNL_UPDATE_INTERVAL = 300     # seconds
 
 MAX_OPEN_TRADES = 2
 MAX_TRADES_PER_DAY = 5
 
-SCAN_INTERVAL = 30
+MIN_LIQ_USD = 50_000
+MIN_SCORE = 60
+AGE_MIN_DAYS = 0
+AGE_MAX_DAYS = 14
 
 SOL_MINT = "So11111111111111111111111111111111111111112"
 LAMPORTS_PER_SOL = 1_000_000_000
 
-# ================= LOGGING =================
+DEX_API = "https://api.dexscreener.com/latest/dex/pairs/solana"
+
+# ===================== LOGGING =====================
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[logging.StreamHandler(), logging.FileHandler("bot.log")]
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler("bot.log")
+    ]
 )
 log = logging.getLogger("BOT")
 
-# ================= VALIDATION =================
+# ===================== VALIDATION =====================
 if not RPC_URL or not PRIVATE_KEY:
-    raise SystemExit("❌ Missing RPC_URL or PRIVATE_KEY")
+    raise SystemExit("❌ RPC_URL or PRIVATE_KEY missing")
 
 client = Client(RPC_URL)
 
-# ================= WALLET =================
+# ===================== WALLET =====================
 def load_keypair(pk: str) -> Keypair:
-    if pk.strip().startswith("["):
+    pk = pk.strip()
+    if pk.startswith("["):
         return Keypair.from_bytes(bytes(json.loads(pk)))
     return Keypair.from_base58_string(pk)
 
 kp = load_keypair(PRIVATE_KEY)
 WALLET_PUBKEY = kp.pubkey()
 
-# ================= TELEGRAM =================
+# ===================== TELEGRAM =====================
 def tg(msg: str):
     if not TG_TOKEN or not TG_CHAT_ID:
         return
@@ -82,19 +92,28 @@ def tg(msg: str):
             json={"chat_id": TG_CHAT_ID, "text": msg},
             timeout=10
         )
-    except:
+    except Exception:
         pass
 
-# ================= UTIL =================
-def safe_json(r):
+# ===================== SHUTDOWN ALERT =====================
+def shutdown_handler(sig, frame):
+    tg("🛑 BOT STOPPED / VPS SHUTDOWN")
+    log.warning("BOT STOPPED")
+    sys.exit(0)
+
+signal.signal(signal.SIGINT, shutdown_handler)
+signal.signal(signal.SIGTERM, shutdown_handler)
+
+# ===================== HELPERS =====================
+def safe_json(resp):
     try:
-        if not r or "json" not in r.headers.get("Content-Type", ""):
+        if not resp or "json" not in resp.headers.get("Content-Type", ""):
             return None
-        return r.json()
-    except:
+        return resp.json()
+    except Exception:
         return None
 
-# ================= TOKEN AGE (ON-CHAIN) =================
+# ===================== TOKEN AGE =====================
 def get_token_age_days(mint: str) -> int:
     try:
         sigs = client.get_signatures_for_address(
@@ -107,100 +126,118 @@ def get_token_age_days(mint: str) -> int:
         if not block_time:
             return 999
 
-        age_sec = time.time() - block_time
-        return int(age_sec / 86400)
-    except:
+        return int((time.time() - block_time) / 86400)
+    except Exception:
         return 999
 
-# ================= JUPITER =================
-def jupiter_quote(inp, out, lamports):
-    r = requests.get(
-        "https://quote-api.jup.ag/v6/quote",
-        params={
-            "inputMint": inp,
-            "outputMint": out,
-            "amount": lamports,
-            "slippageBps": 100,
-        },
-        timeout=15,
-    )
-    return safe_json(r)
+# ===================== DEX DISCOVERY =====================
+def fetch_dex_pairs():
+    try:
+        r = requests.get(
+            DEX_API,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=15
+        )
+        data = safe_json(r)
+        return data.get("pairs", []) if data else []
+    except Exception:
+        return []
 
-def jupiter_swap(quote):
-    r = requests.post(
-        "https://quote-api.jup.ag/v6/swap",
-        json={
-            "quoteResponse": quote,
-            "userPublicKey": str(WALLET_PUBKEY),
-            "wrapAndUnwrapSol": True,
-        },
-        timeout=20,
-    )
-    data = safe_json(r)
-    if not data:
+# ===================== JUPITER =====================
+def jupiter_quote(input_mint, output_mint, lamports):
+    try:
+        r = requests.get(
+            "https://quote-api.jup.ag/v6/quote",
+            params={
+                "inputMint": input_mint,
+                "outputMint": output_mint,
+                "amount": lamports,
+                "slippageBps": 100
+            },
+            timeout=15
+        )
+        return safe_json(r)
+    except Exception:
         return None
 
-    tx = VersionedTransaction.from_bytes(
-        base64.b64decode(data["swapTransaction"])
-    )
-    tx.sign([kp])
-    sig = client.send_raw_transaction(
-        tx.serialize(), skip_preflight=True
-    )
-    return sig
+def jupiter_swap(quote):
+    try:
+        r = requests.post(
+            "https://quote-api.jup.ag/v6/swap",
+            json={
+                "quoteResponse": quote,
+                "userPublicKey": str(WALLET_PUBKEY),
+                "wrapAndUnwrapSol": True
+            },
+            timeout=20
+        )
+        data = safe_json(r)
+        if not data:
+            return None
 
+        tx = VersionedTransaction.from_bytes(
+            base64.b64decode(data["swapTransaction"])
+        )
+        tx.sign([kp])
+        return client.send_raw_transaction(
+            tx.serialize(),
+            skip_preflight=True
+        )
+    except Exception:
+        return None
 
-# ================= SCORE =================
-def calc_score(quote):
+# ===================== SCORE =====================
+def calc_score(pair):
     score = 0
 
-    impact = quote.get("priceImpactPct", 1)
-    routes = len(quote.get("routePlan", []))
+    liq = pair.get("liquidity", {}).get("usd", 0)
+    vol = pair.get("volume", {}).get("h24", 0)
+    change = pair.get("priceChange", {}).get("h1", 0)
 
-    if impact <= 0.01: score += 30
-    elif impact <= 0.03: score += 20
-    elif impact <= 0.05: score += 10
+    if liq >= 200_000: score += 25
+    elif liq >= 100_000: score += 20
+    elif liq >= 50_000: score += 15
 
-    if routes >= 2: score += 20
-    else: score += 10
+    if vol >= 500_000: score += 20
+    elif vol >= 200_000: score += 15
 
-    out_amt = int(quote.get("outAmount", 0))
-    if out_amt > 0:
-        score += 20
+    if change >= 10: score += 20
+    elif change >= 5: score += 10
 
     return score
 
-# ================= STATE =================
+# ===================== STATE =====================
 open_trades = {}
 trades_today = 0
 current_day = datetime.now(timezone.utc).date()
+last_pnl_update = 0
 
-# ================= MAIN =================
+# ===================== MAIN =====================
 def main():
-    global trades_today, current_day
+    global trades_today, current_day, last_pnl_update
 
-    tg("🚀 SOLANA BOT LIVE (PRODUCTION)")
-    log.info("BOT STARTED – LIVE MONEY")
+    tg("🚀 SOLANA BOT STARTED")
+    log.info("BOT STARTED")
 
     while True:
         try:
-            # Daily reset
             today = datetime.now(timezone.utc).date()
             if today != current_day:
                 trades_today = 0
                 current_day = today
 
-            tokens = fetch_jupiter_tokens()
-            log.info("SCAN %d TOKENS", len(tokens))
+            pairs = fetch_dex_pairs()
+            log.info("SCAN %d PAIRS", len(pairs))
 
-            for t in tokens:
+            for p in pairs:
                 if len(open_trades) >= MAX_OPEN_TRADES:
                     break
                 if trades_today >= MAX_TRADES_PER_DAY:
                     break
 
-                mint = t.get("address")
-                symbol = t.get("symbol")
+                base = p.get("baseToken", {})
+                mint = base.get("address")
+                symbol = base.get("symbol")
 
                 if not mint or not symbol:
                     continue
@@ -208,57 +245,53 @@ def main():
                     continue
 
                 age = get_token_age_days(mint)
-                if age < AGE_MIN or age > AGE_MAX:
-                    log.info("SKIP %s | age=%d", symbol, age)
+                if age < AGE_MIN_DAYS or age > AGE_MAX_DAYS:
+                    continue
+
+                score = calc_score(p)
+                if score < MIN_SCORE:
                     continue
 
                 lamports = int(TRADE_AMOUNT_SOL * LAMPORTS_PER_SOL)
                 quote = jupiter_quote(SOL_MINT, mint, lamports)
                 if not quote:
-                    log.info("SKIP %s | no route", symbol)
-                    continue
-
-                score = calc_score(quote)
-                if score < MIN_SCORE:
-                    log.info("SKIP %s | score=%d", symbol, score)
                     continue
 
                 sig = jupiter_swap(quote)
                 if not sig:
                     continue
 
-                entry_sol = lamports / LAMPORTS_PER_SOL
-
                 open_trades[symbol] = {
                     "mint": mint,
-                    "entry_sol": entry_sol,
-                    "time": time.time()
+                    "entry_sol": TRADE_AMOUNT_SOL
                 }
                 trades_today += 1
 
-                log.info("BUY %s | TX=%s", symbol, sig)
-                tg(f"🟢 BUY {symbol}\nEntry: {entry_sol:.4f} SOL\nTX: {sig}")
+                tg(f"🟢 BUY {symbol}\n{TRADE_AMOUNT_SOL} SOL\nTX: {sig}")
+                log.info("BUY %s", symbol)
 
             # ===== PNL UPDATE =====
-            for sym, pos in list(open_trades.items()):
-                quote = jupiter_quote(
-                    pos["mint"], SOL_MINT, int(1 * LAMPORTS_PER_SOL)
-                )
-                if not quote:
-                    continue
+            if time.time() - last_pnl_update >= PNL_UPDATE_INTERVAL:
+                last_pnl_update = time.time()
+                for sym, pos in open_trades.items():
+                    quote = jupiter_quote(
+                        pos["mint"],
+                        SOL_MINT,
+                        LAMPORTS_PER_SOL
+                    )
+                    if not quote:
+                        continue
 
-                cur_sol = int(quote["outAmount"]) / LAMPORTS_PER_SOL
-                pnl = ((cur_sol - pos["entry_sol"]) / pos["entry_sol"]) * 100
-
-                tg(f"📊 {sym} PnL: {pnl:.2f}%")
+                    cur_sol = int(quote["outAmount"]) / LAMPORTS_PER_SOL
+                    pnl = ((cur_sol - pos["entry_sol"]) / pos["entry_sol"]) * 100
+                    tg(f"📊 {sym} PnL: {pnl:.2f}%")
 
             time.sleep(SCAN_INTERVAL)
 
-        except Exception:
+        except Exception as e:
             log.exception("MAIN LOOP ERROR")
             tg("❌ BOT ERROR – CHECK VPS LOGS")
-            time.sleep(10)
+            time.sleep(15)
 
 if __name__ == "__main__":
     main()
-
