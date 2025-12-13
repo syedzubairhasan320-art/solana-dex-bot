@@ -149,11 +149,6 @@ def jupiter_swap(quote):
     )
     return sig
 
-# ================= TOKEN DISCOVERY =================
-def fetch_jupiter_tokens():
-    r = requests.get("https://token.jup.ag/all", timeout=20)
-    data = safe_json(r)
-    return data if isinstance(data, list) else []
 
 # ================= SCORE =================
 def calc_score(quote):
@@ -266,3 +261,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
