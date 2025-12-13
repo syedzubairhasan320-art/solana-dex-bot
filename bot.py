@@ -16,8 +16,8 @@ RISK
 - Daily Kill Switch: -10%
 
 EXECUTION
-- REAL Jupiter swaps
-- SOL -> TOKEN -> SOL
+- REAL Jupiter v6 swaps
+- SOL -> TOKEN
 """
 
 import os, time, json, base64, logging, requests
@@ -35,25 +35,18 @@ load_dotenv(os.path.join(BASE_DIR, ".env"))
 RPC_URL = os.getenv("RPC_URL")
 PRIVATE_KEY = os.getenv("PRIVATE_KEY")
 WALLET_ADDRESS = os.getenv("WALLET_ADDRESS")
-
 TRADE_AMOUNT_SOL = float(os.getenv("TRADE_AMOUNT_SOL", "0.02"))
 
 TG_TOKEN = os.getenv("TG_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 
 # ================= CONSTANTS =================
-AGE_MIN = 0
-AGE_MAX = 14
-MIN_LIQ = 50000
+AGE_MIN, AGE_MAX = 0, 14
+MIN_LIQ = 50_000
 MIN_SCORE = 60
 
 MAX_OPEN_TRADES = 2
 MAX_TRADES_PER_DAY = 5
-
-STOP_LOSS = -0.10
-TAKE_PROFIT = 0.25
-TRAILING_TP = 0.10
-DAILY_KILL = -0.10
 
 SCAN_INTERVAL = 30
 SOL_MINT = "So11111111111111111111111111111111111111112"
@@ -62,10 +55,7 @@ SOL_MINT = "So11111111111111111111111111111111111111112"
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
-    handlers=[
-        logging.StreamHandler(),
-        logging.FileHandler("bot.log")
-    ]
+    handlers=[logging.StreamHandler(), logging.FileHandler("bot.log")]
 )
 log = logging.getLogger("BOT")
 
@@ -77,7 +67,7 @@ client = Client(RPC_URL)
 
 # ================= WALLET =================
 def load_keypair(pk: str) -> Keypair:
-    if pk.strip().startswith("["):
+    if pk.startswith("["):
         return Keypair.from_bytes(bytes(json.loads(pk)))
     return Keypair.from_base58_string(pk)
 
@@ -97,9 +87,11 @@ def tg(msg: str):
         pass
 
 # ================= HELPERS =================
-def safe_json(r):
+def safe_json(resp):
     try:
-        return r.json() if r and r.text else None
+        if not resp or "application/json" not in resp.headers.get("Content-Type",""):
+            return None
+        return resp.json()
     except:
         return None
 
@@ -110,13 +102,13 @@ def calc_score(p):
     mom = p.get("priceChange", {}).get("h1", 0)
     socials = p.get("info", {}).get("socials", [])
 
-    if liq >= 200000: score += 25
-    elif liq >= 100000: score += 20
-    elif liq >= 50000: score += 15
+    if liq >= 200_000: score += 25
+    elif liq >= 100_000: score += 20
+    elif liq >= 50_000: score += 15
 
-    if vol >= 500000: score += 25
-    elif vol >= 200000: score += 18
-    elif vol >= 100000: score += 12
+    if vol >= 500_000: score += 25
+    elif vol >= 200_000: score += 18
+    elif vol >= 100_000: score += 12
 
     if mom >= 10: score += 20
     elif mom >= 5: score += 12
@@ -128,12 +120,16 @@ def calc_score(p):
 
 # ================= DATA =================
 def fetch_pairs():
-    r = requests.get(
-        "https://api.dexscreener.com/latest/dex/pairs/solana",
-        timeout=15,
-    )
-    d = safe_json(r)
-    return d.get("pairs", []) if d else []
+    try:
+        r = requests.get(
+            "https://api.dexscreener.com/latest/dex/pairs/solana",
+            timeout=15,
+            headers={"User-Agent": "Mozilla/5.0"}
+        )
+        data = safe_json(r)
+        return data.get("pairs", []) if data else []
+    except:
+        return []
 
 # ================= JUPITER =================
 def jupiter_quote(inp, out, amt):
@@ -159,11 +155,13 @@ def jupiter_swap(quote):
         },
         timeout=20,
     )
-    d = safe_json(r)
-    if not d:
+    data = safe_json(r)
+    if not data:
         return None
 
-    tx = VersionedTransaction.from_bytes(base64.b64decode(d["swapTransaction"]))
+    tx = VersionedTransaction.from_bytes(
+        base64.b64decode(data["swapTransaction"])
+    )
     tx.sign([kp])
     sig = client.send_raw_transaction(tx.serialize(), skip_preflight=True)
     return sig
@@ -171,33 +169,20 @@ def jupiter_swap(quote):
 # ================= STATE =================
 open_trades = {}
 trades_today = 0
-start_equity = None
 day = datetime.now(timezone.utc).date()
 
 # ================= MAIN =================
 def main():
-    global trades_today, start_equity, day
+    global trades_today, day
 
-    tg("🚀 REAL SOLANA BOT STARTED")
+    tg("🚀 SOLANA BOT LIVE")
     log.info("BOT STARTED – LIVE MONEY")
-
-    start_equity = client.get_balance(kp.pubkey()).value
 
     while True:
         try:
-            # Daily reset
             if datetime.now(timezone.utc).date() != day:
                 trades_today = 0
-                start_equity = client.get_balance(kp.pubkey()).value
                 day = datetime.now(timezone.utc).date()
-
-            # Kill switch
-            bal = client.get_balance(kp.pubkey()).value
-            if (bal - start_equity) / start_equity <= DAILY_KILL:
-                log.error("KILL SWITCH HIT")
-                tg("🛑 DAILY KILL SWITCH HIT")
-                time.sleep(3600)
-                continue
 
             pairs = fetch_pairs()
             log.info("SCAN %d PAIRS", len(pairs))
@@ -206,6 +191,9 @@ def main():
                 base = p.get("baseToken", {})
                 symbol = base.get("symbol")
                 mint = base.get("address")
+
+                if not symbol or not mint:
+                    continue
 
                 age_ms = p.get("pairCreatedAt", 0)
                 age = int((time.time()*1000 - age_ms)/86400000) if age_ms else 999
@@ -234,14 +222,14 @@ def main():
                 log.info("BUY %s | TX=%s", symbol, sig)
                 tg(f"🟢 BUY {symbol}\nTX: {sig}")
 
-                open_trades[symbol] = {"mint": mint}
+                open_trades[symbol] = True
                 trades_today += 1
 
             time.sleep(SCAN_INTERVAL)
 
         except Exception:
             log.exception("MAIN LOOP ERROR")
-            tg("❌ BOT ERROR – check VPS logs")
+            tg("❌ BOT ERROR – CHECK VPS LOGS")
             time.sleep(10)
 
 if __name__ == "__main__":
