@@ -1,180 +1,187 @@
-""" SOLANA DEX LIVE TRADING BOT – FINAL (50K LIQUIDITY)
+#!/usr/bin/env python3
+# Solana DEX Trading Bot - Stable Debug Version
 
-✔ REAL market scan (DexScreener) ✔ REAL execution (Jupiter) ✔ Min liquidity = 50,000 USD (as requested) ✔ Full DEBUG logs (scan / reject / entry / exit) ✔ Telegram ONLY for important events (no spam) ✔ Safe JSON handling (no crashes)
+import os
+import time
+import json
+import logging
+import requests
+from datetime import datetime, timezone
 
-⚠ IMPORTANT
+from dotenv import load_dotenv
+from solana.rpc.api import Client
 
-Secrets must be in .env (never commit .env)
+# ===================== LOAD ENV =====================
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
 
-Start with DRY_RUN=true
+RPC_URL = os.getenv("RPC_URL")
+WALLET_ADDRESS = os.getenv("WALLET_ADDRESS")
 
-Switch to DRY_RUN=false only after observing logs """
+TG_TOKEN = os.getenv("TG_TOKEN")
+TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 
+# ===================== VALIDATION =====================
+if not RPC_URL:
+    raise RuntimeError("RPC_URL missing in .env")
 
-import os import time import json import base64 import logging import requests from dotenv import load_dotenv from solana.rpc.api import Client from solana.keypair import Keypair from solana.transaction import Transaction
+if not TG_TOKEN or not TG_CHAT_ID:
+    raise RuntimeError("Telegram credentials missing")
 
-================= LOAD ENV =================
+# ===================== CONFIG =====================
+MIN_LIQUIDITY_USD = 50000
+AGE_MIN_DAYS = 0
+AGE_MAX_DAYS = 14
+SCORE_MIN = 60
 
-load_dotenv()
+TRADE_AMOUNT_USD = float(os.getenv("TRADE_AMOUNT_USD", 10))
+MAX_OPEN_TRADES = int(os.getenv("MAX_OPEN_TRADES", 2))
+MAX_TRADES_PER_DAY = int(os.getenv("MAX_TRADES_PER_DAY", 5))
 
-RPC_URL = os.getenv("RPC_URL") PRIVATE_KEY = os.getenv("PRIVATE_KEY") WALLET_ADDRESS = os.getenv("WALLET_ADDRESS")
+KILL_SWITCH_PERCENT = int(os.getenv("KILL_SWITCH_PERCENT", 10))
 
-Trading
+SCAN_INTERVAL = 20  # seconds
 
-TRADE_AMOUNT_USD = float(os.getenv("TRADE_AMOUNT_USD", 10)) MAX_OPEN_TRADES = int(os.getenv("MAX_OPEN_TRADES", 2)) MAX_TRADES_PER_DAY = int(os.getenv("MAX_TRADES_PER_DAY", 5))
+# ===================== LOGGING =====================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler("bot.log")
+    ]
+)
 
-Filters (FINAL – AS REQUESTED)
+log = logging.getLogger("SOLANA_BOT")
 
-AGE_MIN_DAYS = int(os.getenv("AGE_MIN_DAYS", 0)) AGE_MAX_DAYS = int(os.getenv("AGE_MAX_DAYS", 14)) MIN_LIQUIDITY_USD = float(os.getenv("MIN_LIQUIDITY_USD", 50000))  # 🔒 50K LOCKED MIN_SCORE = int(os.getenv("MIN_SCORE", 60))
-
-Risk
-
-HARD_SL_PCT = float(os.getenv("HARD_SL_PCT", 0.25)) TRAIL_PCT = float(os.getenv("TRAIL_PCT", 0.25))
-
-Mode
-
-DRY_RUN = os.getenv("DRY_RUN", "true").lower() == "true" SCAN_INTERVAL = int(os.getenv("SCAN_INTERVAL", 30))
-
-Telegram
-
-TG_TOKEN = os.getenv("TG_TOKEN") TG_CHAT_ID = os.getenv("TG_CHAT_ID")
-
-================= LOGGING =================
-
-logging.basicConfig( level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", ) log = logging.info
-
-================= CHECKS =================
-
-if not RPC_URL: raise SystemExit("RPC_URL missing") if not WALLET_ADDRESS: raise SystemExit("WALLET_ADDRESS missing")
-
+# ===================== CLIENT =====================
 client = Client(RPC_URL)
 
-================= WALLET =================
-
-def load_keypair(pk: str) -> Keypair: try: if pk.strip().startswith('['): return Keypair.from_secret_key(bytes(json.loads(pk))) return Keypair.from_base58_string(pk) except Exception as e: raise SystemExit(f"Invalid PRIVATE_KEY: {e}")
-
-kp = load_keypair(PRIVATE_KEY) if PRIVATE_KEY else None
-
-================= TELEGRAM (FIXED) =================
-
-def tg(msg): if not TG_TOKEN or not TG_CHAT_ID: return try: requests.post( f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", json={"chat_id": TG_CHAT_ID, "text": msg}, timeout=5 ) except Exception: pass
-
-================= SAFE JSON =================
-
-def safe_json(resp): try: if not resp or not resp.text or not resp.text.strip(): return None return resp.json() except Exception: return None
-
-================= SCORE ENGINE =================
-
-def calc_score(p): score = 0 liq = p.get("liquidity", {}).get("usd", 0) vol = p.get("volume", {}).get("h24", 0) mom = p.get("priceChange", {}).get("h1", 0)
-
-if liq >= 200000: score += 25
-elif liq >= 100000: score += 20
-elif liq >= 50000: score += 15
-
-if vol >= 500000: score += 25
-elif vol >= 200000: score += 18
-elif vol >= 100000: score += 12
-
-if mom >= 10: score += 20
-elif mom >= 5: score += 12
-
-socials = p.get("info", {}).get("socials", [])
-if len(socials) >= 3: score += 15
-elif len(socials) >= 1: score += 8
-
-score += 10
-return score
-
-================= DATA =================
-
-def fetch_pairs(): r = requests.get("https://api.dexscreener.com/latest/dex/pairs/solana", timeout=15) data = safe_json(r) if not data: log("⚠ DexScreener empty response") return [] return data.get("pairs", [])
-
-================= JUPITER =================
-
-def jupiter_quote(input_mint, output_mint, amount): r = requests.get( "https://quote-api.jup.ag/v6/quote", params={ "inputMint": input_mint, "outputMint": output_mint, "amount": amount, "slippageBps": 100, }, timeout=15, ) return safe_json(r)
-
-def jupiter_swap(quote): r = requests.post( "https://quote-api.jup.ag/v6/swap", json={ "quoteResponse": quote, "userPublicKey": WALLET_ADDRESS, "wrapAndUnwrapSol": True, }, timeout=20, ) data = safe_json(r) if not data: return None tx = Transaction.deserialize(base64.b64decode(data["swapTransaction"])) tx.sign(kp) return client.send_transaction(tx, kp, opts={"skip_preflight": True})
-
-================= STATE =================
-
-open_trades = {} trades_today = 0
-
-================= MAIN LOOP =================
-
-def main(): global trades_today
-
-tg("🚀 LIVE Solana DEX Bot Started" + (" (DRY RUN)" if DRY_RUN else ""))
-log("BOT STARTED")
-
-while True:
+# ===================== TELEGRAM =====================
+def tg_send(msg: str):
     try:
-        pairs = fetch_pairs()
-        log(f"SCAN {len(pairs)} pairs")
-
-        for p in pairs:
-            base = p.get("baseToken", {})
-            symbol = base.get("symbol")
-            mint = base.get("address")
-
-            age_ms = p.get("pairCreatedAt", 0)
-            age_days = int((time.time()*1000 - age_ms) / 86400000) if age_ms else 999
-            liq = p.get("liquidity", {}).get("usd", 0)
-            score = calc_score(p)
-            price = float(p.get("priceUsd", 0))
-
-            log(f"CHK {symbol} | age={age_days} | liq={int(liq)} | score={score}")
-
-            if age_days < AGE_MIN_DAYS or age_days > AGE_MAX_DAYS:
-                log("REJ age"); continue
-            if liq < MIN_LIQUIDITY_USD:
-                log("REJ liquidity"); continue
-            if score < MIN_SCORE:
-                log("REJ score"); continue
-            if symbol in open_trades or len(open_trades) >= MAX_OPEN_TRADES:
-                continue
-            if trades_today >= MAX_TRADES_PER_DAY:
-                break
-
-            # ENTRY
-            log(f"ENTRY {symbol}")
-            tg(f"🟢 ENTRY {symbol} | score={score} | liq={int(liq)}")
-
-            if not DRY_RUN:
-                quote = jupiter_quote(
-                    "So11111111111111111111111111111111111111112",
-                    mint,
-                    int(TRADE_AMOUNT_USD * 1e6),
-                )
-                if not quote:
-                    continue
-                jupiter_swap(quote)
-
-            open_trades[symbol] = {
-                "entry": price,
-                "high": price,
-            }
-            trades_today += 1
-
-        # MANAGE OPEN TRADES
-        for p in pairs:
-            sym = p.get("baseToken", {}).get("symbol")
-            if sym not in open_trades:
-                continue
-            price = float(p.get("priceUsd", 0))
-            t = open_trades[sym]
-            t["high"] = max(t["high"], price)
-
-            if price <= t["entry"] * (1 - HARD_SL_PCT):
-                tg(f"🔴 EXIT {sym} HARD SL")
-                del open_trades[sym]
-            elif price <= t["high"] * (1 - TRAIL_PCT):
-                tg(f"🔴 EXIT {sym} TRAIL")
-                del open_trades[sym]
-
-        time.sleep(SCAN_INTERVAL)
-
+        url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
+        payload = {
+            "chat_id": TG_CHAT_ID,
+            "text": msg,
+            "parse_mode": "HTML"
+        }
+        r = requests.post(url, json=payload, timeout=10)
+        if r.status_code != 200:
+            log.warning("Telegram failed: %s", r.text)
     except Exception as e:
-        log(f"ERR {e}")
-        time.sleep(5)
+        log.warning("Telegram exception: %s", e)
 
-if name == "main": main()
+# ===================== PLACEHOLDER DATA =====================
+def fetch_new_tokens():
+    """
+    Replace this with Birdeye / DexScreener later.
+    Currently MOCK data for stability.
+    """
+    return [
+        {
+            "symbol": "TEST",
+            "liquidity": 82000,
+            "age_days": 5,
+            "score": 67,
+            "price": 0.0023
+        }
+    ]
+
+# ===================== FILTER LOGIC =====================
+def token_passes(token):
+    reasons = []
+
+    if token["liquidity"] < MIN_LIQUIDITY_USD:
+        reasons.append("low_liquidity")
+
+    if not (AGE_MIN_DAYS <= token["age_days"] <= AGE_MAX_DAYS):
+        reasons.append("age_outside_range")
+
+    if token["score"] < SCORE_MIN:
+        reasons.append("low_score")
+
+    if reasons:
+        log.info(
+            "REJECT %s | reasons=%s | liq=%s age=%s score=%s",
+            token["symbol"], reasons,
+            token["liquidity"], token["age_days"], token["score"]
+        )
+        return False
+
+    log.info(
+        "PASS %s | liq=%s age=%s score=%s",
+        token["symbol"], token["liquidity"],
+        token["age_days"], token["score"]
+    )
+    return True
+
+# ===================== TRADE ENGINE (SAFE MOCK) =====================
+open_trades = 0
+trades_today = 0
+day_marker = datetime.now(timezone.utc).date()
+
+def reset_daily():
+    global trades_today, day_marker
+    today = datetime.now(timezone.utc).date()
+    if today != day_marker:
+        trades_today = 0
+        day_marker = today
+
+def execute_trade(token):
+    global open_trades, trades_today
+
+    if open_trades >= MAX_OPEN_TRADES:
+        log.info("SKIP trade: max open trades reached")
+        return
+
+    if trades_today >= MAX_TRADES_PER_DAY:
+        log.info("SKIP trade: daily limit reached")
+        return
+
+    open_trades += 1
+    trades_today += 1
+
+    log.info("TRADE OPEN %s | price=%s", token["symbol"], token["price"])
+    tg_send(
+        f"🚀 <b>TRADE OPEN</b>\n"
+        f"Token: {token['symbol']}\n"
+        f"Price: {token['price']}\n"
+        f"Liquidity: ${token['liquidity']}\n"
+        f"Age: {token['age_days']} days\n"
+        f"Score: {token['score']}"
+    )
+
+    # Mock holding
+    time.sleep(5)
+
+    open_trades -= 1
+    log.info("TRADE CLOSE %s", token["symbol"])
+    tg_send(f"✅ <b>TRADE CLOSED</b>\nToken: {token['symbol']}")
+
+# ===================== MAIN LOOP =====================
+def main():
+    tg_send("🚀 Solana DEX Bot Started (DEBUG MODE)")
+    log.info("Bot started | Wallet=%s", WALLET_ADDRESS)
+
+    while True:
+        try:
+            reset_daily()
+
+            tokens = fetch_new_tokens()
+            log.info("SCAN: found %d tokens", len(tokens))
+
+            for token in tokens:
+                if token_passes(token):
+                    execute_trade(token)
+
+            time.sleep(SCAN_INTERVAL)
+
+        except Exception as e:
+            log.exception("MAIN LOOP ERROR")
+            tg_send(f"❌ Bot error: {str(e)}")
+            time.sleep(10)
+
+# ===================== ENTRY =====================
+if __name__ == "__main__":
+    main()
